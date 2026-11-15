@@ -34,6 +34,8 @@ Sampl Moa is a free Mac app that gathers the samples scattered across your compu
 
 Choose **Sampler** in the toolbar, or press ⇧⌘S, to play your samples on pads and record what you play.
 
+<img src="docs/screenshot-sampler-en.png" width="800" alt="The sampler under the sample list: banks A to D above a 4 by 4 grid of pads, the selected pad's waveform with its play mode and tempo, and channel strips with EQ, effects, and faders at the side.">
+
 - **64 pads:** Four banks of 16, A to D, as on an MPC, plus one sound to play across the keys. Drag samples from the list onto a pad.
 - **MIDI controllers:** An Akai MPK mini works as soon as it's plugged in. Teach any other controller its pads and knobs, and its setup is remembered. No controller? Play from your Mac's keyboard.
 - **Recording:** Record loops over a click, with a count-in, tap tempo, quantize, and swing.
@@ -118,6 +120,8 @@ Sampl Moa는 컴퓨터 곳곳에 흩어진 샘플을 한곳에 모아, 바로 �
 ### 샘플러
 
 툴바의 **샘플러** 버튼을 누르거나 ⇧⌘S를 누르면, 샘플을 패드에 올려 연주하고 녹음할 수 있습니다.
+
+<img src="docs/screenshot-sampler-ko.png" width="800" alt="샘플 목록 아래의 샘플러: A~D 뱅크 버튼과 4×4 패드, 선택한 패드의 파형과 재생 모드·템포, 옆쪽의 EQ·이펙트·페이더 채널 스트립.">
 
 - **패드 64개:** MPC처럼 A~D 뱅크마다 16개씩, 그리고 건반으로 연주하는 소리 하나가 있습니다. 목록에서 샘플을 패드로 끌어다 놓으면 됩니다.
 - **MIDI 컨트롤러:** Akai MPK mini는 연결하면 바로 쓸 수 있습니다. 다른 컨트롤러는 패드와 노브를 매핑하면 되고, 설정은 기기마다 기억됩니다. 컨트롤러가 없으면 Mac 키보드로 연주할 수 있습니다.
