@@ -22,6 +22,18 @@ struct SamplerTransportBar: View {
 
             Spacer(minLength: 6)
 
+            patternActions
+                // Offered its room before the rest, so that where the window is too narrow for everything, as at its
+                // narrowest with the sidebar showing, Send to DAW gives way down to its icon rather than another
+                // button being cut off.
+                .layoutPriority(1)
+        }
+        .frame(height: 26)
+        .font(.callout)
+    }
+
+    private var patternActions: some View {
+        HStack(spacing: 10) {
             Button(action: sequencer.undoLastTake) {
                 Image(systemName: "arrow.uturn.backward")
             }
@@ -41,16 +53,19 @@ struct SamplerTransportBar: View {
             Button {
                 showsExport = true
             } label: {
-                Label("Send to DAW", systemImage: "square.and.arrow.up")
+                ViewThatFits(in: .horizontal) {
+                    Label("Send to DAW", systemImage: "square.and.arrow.up")
+                    Label("Send to DAW", systemImage: "square.and.arrow.up")
+                        .labelStyle(.iconOnly)
+                }
             }
             .controlSize(.small)
             .disabled(!sequencer.hasNotes)
+            .help("Send to DAW")
             .popover(isPresented: $showsExport, arrowEdge: .bottom) {
                 SamplerExportView(sampler: sampler)
             }
         }
-        .frame(height: 26)
-        .font(.callout)
     }
 
     private var transportButtons: some View {
@@ -103,6 +118,7 @@ struct SamplerTransportBar: View {
 
             Button("Tap") { sequencer.tapTempo() }
                 .controlSize(.small)
+                .fixedSize()
                 .help("Tap along with the beat to set the tempo (T).")
         }
     }
