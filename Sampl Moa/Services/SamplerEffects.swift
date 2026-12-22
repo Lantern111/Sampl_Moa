@@ -33,7 +33,7 @@ final class SamplerEffects {
 
     @Observable
     final class Loaded: Identifiable {
-        let id = UUID()
+        let id: UUID
         let name: String
         let source: Available
         let unit: AVAudioUnit
@@ -42,10 +42,13 @@ final class SamplerEffects {
         var isOn = true {
             didSet { unit.auAudioUnit.shouldBypassEffect = !isOn }
         }
+        /// Its settings when they were last asked for.
+        @ObservationIgnored fileprivate var state: Data?
         @ObservationIgnored fileprivate var window: NSWindow?
-        @ObservationIgnored fileprivate var closeObserver: NSObjectProtocol?
+        @ObservationIgnored fileprivate var windowObservers: [NSObjectProtocol] = []
 
-        init(source: Available, unit: AVAudioUnit, slot: Int?) {
+        init(id: UUID = UUID(), source: Available, unit: AVAudioUnit, slot: Int?) {
+            self.id = id
             self.name = SamplerBuiltInEffect.matching(
                 type: source.type,
                 subType: source.subType,
@@ -65,9 +68,33 @@ final class SamplerEffects {
     /// The name of a plug-in that wouldn't load here, to say so instead of quietly doing nothing.
     private(set) var pluginThatFailed: String?
 
-    /// What gets written to disk. A plug-in's settings are read when its window closes, not on every save, since
-    /// asking a plug-in in another process for them takes a moment.
-    @ObservationIgnored private(set) var savedEntries: [SamplerPluginEntry] = []
+    /// Every plug-in in the kit, in order. One that hasn't loaded, or couldn't, keeps its place and everything saved
+    /// about it, so a plug-in that fails to open once isn't lost from the kit.
+    private struct Place {
+        let id: UUID
+        /// What was saved, until it loads.
+        var waiting: SamplerPluginEntry?
+        var hasFailed = false
+    }
+    private var places: [Place] = []
+
+    /// What gets written to disk. A plug-in's settings are read when its window closes or stops being the one in use,
+    /// not on every save, since asking a plug-in in another process for them takes a moment.
+    var savedEntries: [SamplerPluginEntry] {
+        places.compactMap { place in
+            place.waiting ?? loaded.first { $0.id == place.id }.map { plugin in
+                SamplerPluginEntry(
+                    name: plugin.name,
+                    type: plugin.source.type,
+                    subType: plugin.source.subType,
+                    manufacturer: plugin.source.manufacturerCode,
+                    slot: plugin.slot,
+                    isOn: plugin.isOn,
+                    state: plugin.state
+                )
+            }
+        }
+    }
 
     @ObservationIgnored private let engine: SamplerEngine
     @ObservationIgnored private let onChange: () -> Void
@@ -133,6 +160,18 @@ final class SamplerEffects {
         pluginThatFailed = nil
     }
 
+    /// Whether the plug-in that failed is one the kit is keeping a place for, rather than one just being added.
+    var failedPluginIsInKit: Bool {
+        places.contains { $0.hasFailed && $0.waiting?.name == pluginThatFailed }
+    }
+
+    /// For a plug-in that isn't coming back, such as one that's been uninstalled.
+    func removeFailedPlugin() {
+        places.removeAll { $0.hasFailed && $0.waiting?.name == pluginThatFailed }
+        pluginThatFailed = nil
+        onChange()
+    }
+
     func add(_ plugin: Available, to slot: Int?) {
         isAdding = true
         pluginThatFailed = nil
@@ -142,11 +181,26 @@ final class SamplerEffects {
                 pluginThatFailed = plugin.name
                 return
             }
-            SamplerBuiltInEffect.matching(type: plugin.type, subType: plugin.subType, manufacturer: plugin.manufacturerCode)?
-                .applyStartingSettings(to: unit)
-            let new = Loaded(source: plugin, unit: unit, slot: slot)
+            let new: Loaded
+            if let index = places.firstIndex(where: { place in
+                place.hasFailed && place.waiting.map {
+                    $0.type == plugin.type && $0.subType == plugin.subType
+                        && $0.manufacturer == plugin.manufacturerCode && $0.slot == slot
+                } == true
+            }) {
+                // One that failed earlier and is being tried again goes back where it was, set as it was.
+                new = Loaded(id: places[index].id, source: plugin, unit: unit, slot: slot)
+                Self.apply(places[index].waiting?.state, to: unit)
+                places[index] = Place(id: new.id)
+            } else {
+                SamplerBuiltInEffect.matching(type: plugin.type, subType: plugin.subType, manufacturer: plugin.manufacturerCode)?
+                    .applyStartingSettings(to: unit)
+                new = Loaded(source: plugin, unit: unit, slot: slot)
+                places.append(Place(id: new.id))
+            }
             loaded.append(new)
-            chainChanged()
+            sortByPlace()
+            chainChanged(reading: [new])
             openEditor(of: new)
         }
     }
@@ -154,14 +208,17 @@ final class SamplerEffects {
     func remove(_ plugin: Loaded) {
         plugin.window?.close()
         loaded.removeAll { $0.id == plugin.id }
+        places.removeAll { $0.id == plugin.id }
         chainChanged()
     }
 
     func restore(_ entries: [SamplerPluginEntry]) {
         guard !entries.isEmpty else { return }
-        savedEntries = entries
+        let restoring = entries.map { Place(id: UUID(), waiting: $0) }
+        places = restoring
         Task {
-            for entry in entries {
+            for place in restoring {
+                guard let entry = place.waiting else { continue }
                 let source = Available(
                     name: entry.name,
                     manufacturer: "",
@@ -170,13 +227,19 @@ final class SamplerEffects {
                     manufacturerCode: entry.manufacturer
                 )
                 guard let unit = await load(source) else {
+                    if let index = places.firstIndex(where: { $0.id == place.id }) { places[index].hasFailed = true }
                     pluginThatFailed = entry.name
                     continue
                 }
-                let new = Loaded(source: source, unit: unit, slot: entry.slot)
+                guard let index = places.firstIndex(where: { $0.id == place.id }) else { continue }
+                let new = Loaded(id: place.id, source: source, unit: unit, slot: entry.slot)
                 Self.apply(entry.state, to: unit)
+                new.state = entry.state
                 new.isOn = entry.isOn
+                places[index].waiting = nil
                 loaded.append(new)
+                // One added while these were still loading comes after them.
+                sortByPlace()
             }
             sendChainsToEngine()
         }
@@ -251,9 +314,14 @@ final class SamplerEffects {
         }
     }
 
-    private func chainChanged() {
+    private func sortByPlace() {
+        let order = Dictionary(uniqueKeysWithValues: places.enumerated().map { ($1.id, $0) })
+        loaded.sort { order[$0.id, default: .max] < order[$1.id, default: .max] }
+    }
+
+    private func chainChanged(reading plugins: [Loaded] = []) {
         sendChainsToEngine()
-        readSettings()
+        readSettings(of: plugins)
     }
 
     private func sendChainsToEngine() {
@@ -264,27 +332,27 @@ final class SamplerEffects {
         engine.setPlugins(chain(for: nil).filter(\.isOn).map(\.unit), slotPlugins: slotPlugins)
     }
 
-    private func readSettings() {
-        savedEntries = loaded.map { plugin in
-            SamplerPluginEntry(
-                name: plugin.name,
-                type: plugin.source.type,
-                subType: plugin.source.subType,
-                manufacturer: plugin.source.manufacturerCode,
-                slot: plugin.slot,
-                isOn: plugin.isOn,
-                state: plugin.unit.auAudioUnit.fullState.flatMap {
-                    try? PropertyListSerialization.data(fromPropertyList: $0, format: .binary, options: 0)
-                }
-            )
+    private func readSettings(of plugins: [Loaded]) {
+        for plugin in plugins {
+            // One that doesn't answer keeps what's known.
+            guard let settings = plugin.unit.auAudioUnit.fullState,
+                  let data = try? PropertyListSerialization.data(fromPropertyList: settings, format: .binary, options: 0)
+            else { continue }
+            plugin.state = data
         }
         onChange()
+    }
+
+    /// Settings only change in a plug-in's window, so those with one open are all there is to ask before quitting.
+    func readSettingsOfOpenWindows() {
+        let open = loaded.filter { $0.window != nil }
+        if !open.isEmpty { readSettings(of: open) }
     }
 
     /// Switching a plug-in off or on rebuilds the chain, which stops any sound for a moment, the same as adding one.
     func setOn(_ isOn: Bool, for plugin: Loaded) {
         plugin.isOn = isOn
-        chainChanged()
+        chainChanged(reading: [plugin])
     }
 
     // MARK: - Plug-in windows
@@ -344,14 +412,14 @@ final class SamplerEffects {
             window.setContentSize(content.preferredContentSize)
         }
         plugin.window = window
-        plugin.closeObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: window,
-            queue: .main
-        ) { [weak self, weak plugin] _ in
-            MainActor.assumeIsolated {
-                plugin?.window = nil
-                self?.readSettings()
+        plugin.windowObservers.forEach(NotificationCenter.default.removeObserver)
+        plugin.windowObservers = [NSWindow.willCloseNotification, NSWindow.didResignKeyNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self, weak plugin] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let plugin, plugin.window != nil else { return }
+                    if name == NSWindow.willCloseNotification { plugin.window = nil }
+                    self.readSettings(of: [plugin])
+                }
             }
         }
         window.makeKeyAndOrderFront(nil)

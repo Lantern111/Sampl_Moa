@@ -161,9 +161,14 @@ struct SamplerPanel: View {
             HStack(spacing: 8) {
                 Label("\(plugin) couldn’t be loaded here.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
+                if sampler.effects.failedPluginIsInKit {
+                    Button("Remove", action: sampler.effects.removeFailedPlugin)
+                        .controlSize(.small)
+                        .help("Takes it out of the kit. Otherwise it keeps its place and settings, and is tried again next time.")
+                }
                 Button("OK", action: sampler.effects.dismissFailure)
                     .controlSize(.small)
             }

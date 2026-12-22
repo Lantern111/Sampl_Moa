@@ -2329,6 +2329,16 @@
         }
       }
     },
+    "Remove": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "제거"
+          }
+        }
+      }
+    },
     "Remove Plug-in": {
       "localizations": {
         "ko": {
@@ -2718,6 +2728,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "스윙입니다. 50%는 정박이고, 높을수록 엇박이 늦어집니다."
+          }
+        }
+      }
+    },
+    "Takes it out of the kit. Otherwise it keeps its place and settings, and is tried again next time.": {
+      "localizations": {
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "키트에서 뺍니다. 빼지 않으면 자리와 설정이 그대로 남고, 다음에 앱을 열 때 다시 불러옵니다."
           }
         }
       }

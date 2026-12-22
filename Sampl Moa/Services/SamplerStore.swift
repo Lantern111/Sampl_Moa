@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import Foundation
 import Observation
+import os
 
 /// What a pad shows. Kept apart from the rest of the sampler so that a hit only redraws the pad that was hit.
 @Observable
@@ -163,8 +164,11 @@ final class SamplerStore {
     @ObservationIgnored private var slotsNeedingRoot: Set<Int> = []
     @ObservationIgnored private var keyboardNotes: [Int: SamplerAudio] = [:]
     @ObservationIgnored private var keyboardNotesTask: Task<Void, Never>?
-    @ObservationIgnored private var slotsBeforeChop: [SamplerSlot]?
+    /// Only the pads the chop put slices on, so undoing it leaves everything changed elsewhere since.
+    @ObservationIgnored private var slotsBeforeChop: [Int: SamplerSlot]?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored private var hasUnsavedChanges = false
+    @ObservationIgnored private var saveCount = 0
     @ObservationIgnored private var playheadTask: Task<Void, Never>?
     @ObservationIgnored private var restTask: Task<Void, Never>?
     /// What the library knows about a file's tempo. Nil if the library doesn't have the file, and `.some(nil)` if it
@@ -224,10 +228,18 @@ final class SamplerStore {
                     guard let self else { return }
                     self.applyListening()
                     // Coming to the front wakes the output before anything is hit. Going behind lets it rest soon.
-                    if NSApplication.shared.isActive { self.wakeAudio() } else { self.restWhenQuiet() }
+                    if NSApplication.shared.isActive {
+                        self.wakeAudio()
+                    } else {
+                        self.restWhenQuiet()
+                    }
+                    if name == NSApplication.didBecomeActiveNotification { self.reloadSoundsThatCameBack() }
                 }
             })
         }
+        activityObservers.append(NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveBeforeQuitting() }
+        })
         // Left for later, because the app isn't running yet when this is first created.
         if isOpen {
             Task { self.applyIsOpen() }
@@ -352,6 +364,7 @@ final class SamplerStore {
             ? [first]
             : Array(first..<SamplerSlot.pads(inBank: SamplerSlot.bank(of: first)).upperBound)
         for (index, url) in zip(targets, urls) {
+            endChop(on: index)
             var slot = SamplerSlot()
             slot.path = url.path
             slot.sourceBPM = tempo(of: url)
@@ -370,6 +383,7 @@ final class SamplerStore {
     }
 
     func clear(_ index: Int) {
+        endChop(on: index)
         slots[index] = SamplerSlot()
         reload(index)
         forgetUnusedFiles()
@@ -390,6 +404,7 @@ final class SamplerStore {
         let filled = indices.filter { slots[$0].path != nil }
         guard !filled.isEmpty else { return }
         for index in filled {
+            endChop(on: index)
             slots[index] = SamplerSlot()
             reload(index)
         }
@@ -422,6 +437,7 @@ final class SamplerStore {
 
     /// Keeps the part of the sound that's been chosen, and works out which note it is.
     func copyToKeyboard(_ index: Int) {
+        endChop(on: SamplerSlot.keyboardIndex)
         var slot = slots[index]
         slot.cutGroup = 0
         slot.mode = slot.mode == .oneShot ? .hold : slot.mode
@@ -443,6 +459,10 @@ final class SamplerStore {
             refreshFramesOfUnstretchedSound(index)
         }
         if isFinished {
+            if var session = chopSession, session.slot == index, !session.markers.isEmpty {
+                session.markers = [start] + session.markers.dropFirst().filter { $0 > start && $0 < end }
+                chopSession = session
+            }
             if slots[index].speed != 1 || index == SamplerSlot.keyboardIndex {
                 reload(index)
             } else {
@@ -633,6 +653,11 @@ final class SamplerStore {
         chopSession = nil
     }
 
+    /// For when a pad being chopped is emptied or given another sound, since the slices marked were of the old one.
+    private func endChop(on index: Int) {
+        if chopSession?.slot == index { cancelChop() }
+    }
+
     func setChopStyle(_ style: ChopStyle) {
         chopSession?.style = style
         findChopMarkers()
@@ -732,7 +757,8 @@ final class SamplerStore {
         let first = isPad && index + starts.count <= pads.upperBound ? index : pads.lowerBound
 
         chopSession = nil
-        slotsBeforeChop = slots
+        let filled = first..<min(first + starts.count, pads.upperBound)
+        slotsBeforeChop = Dictionary(uniqueKeysWithValues: filled.map { ($0, slots[$0]) })
         canUndoChop = true
 
         for (offset, sliceStart) in starts.enumerated() where first + offset < pads.upperBound {
@@ -753,9 +779,11 @@ final class SamplerStore {
 
     func undoChop() {
         guard let slotsBeforeChop else { return }
-        let changed = slots.indices.filter { slots[$0] != slotsBeforeChop[$0] }
-        slots = slotsBeforeChop
-        changed.forEach(reload)
+        for (index, slot) in slotsBeforeChop where slots[index] != slot {
+            endChop(on: index)
+            slots[index] = slot
+            reload(index)
+        }
         self.slotsBeforeChop = nil
         canUndoChop = false
         editorGeneration += 1
@@ -1106,7 +1134,21 @@ final class SamplerStore {
         }
         let task = Task { try await SamplerAudio.loadInBackground(url) }
         decoded[url] = task
-        return try await task.value
+        do {
+            return try await task.value
+        } catch {
+            // Not kept, so a file that's come back, such as on a drive plugged in again, is read afresh.
+            if decoded[url] == task { decoded[url] = nil }
+            throw error
+        }
+    }
+
+    /// Sounds whose files were missing, and are there again.
+    private func reloadSoundsThatCameBack() {
+        for index in slots.indices where padStates[index].status == .unavailable {
+            guard let url = slots[index].url, FileManager.default.fileExists(atPath: url.path) else { continue }
+            reload(index)
+        }
     }
 
     private func forgetUnusedFiles() {
@@ -1416,12 +1458,19 @@ final class SamplerStore {
         guard !hasLoadedKit else { return }
         hasLoadedKit = true
 
-        guard let data = try? Data(contentsOf: Self.kitFile) else { return }
+        guard FileManager.default.fileExists(atPath: Self.kitFile.path) else { return }
+        guard let data = try? Data(contentsOf: Self.kitFile) else {
+            Self.keepCopyOfUnreadableKit()
+            return
+        }
         Self.keepCopyIfFromBeforeBanks(data)
         guard let kit = try? JSONDecoder().decode(SamplerKit.self, from: data),
               kit.slots.count == SamplerSlot.count, kit.padBindings.count == SamplerSlot.padsPerBank,
               kit.knobControllers.count == SamplerKnob.allCases.count
-        else { return }
+        else {
+            Self.keepCopyOfUnreadableKit()
+            return
+        }
 
         slots = kit.slots
         padBindings = kit.padBindings
@@ -1430,6 +1479,13 @@ final class SamplerStore {
         master = kit.master
         engine.setMaster(master)
         sequencer.load(kit.pattern)
+        // Kits saved by 1.1.1 and earlier could have a new tempo with the speeds from before it.
+        lastFollowedTempo = kit.pattern.bpm
+        for index in slots.indices where slots[index].followsTempo {
+            if let source = slots[index].sourceBPM {
+                slots[index].speed = SampleTempo.speed(from: source, to: kit.pattern.bpm)
+            }
+        }
         slots.indices.forEach(reload)
         effects.restore(kit.plugins)
     }
@@ -1445,8 +1501,14 @@ final class SamplerStore {
         try? data.write(to: copy, options: .atomic)
     }
 
-    private func saveSoon() {
-        saveTask?.cancel()
+    /// Saving would replace a kit that can't be read with an empty one, so it's set aside first.
+    private static func keepCopyOfUnreadableKit() {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let copy = kitFile.deletingLastPathComponent().appending(path: "Sampler Kit unreadable \(stamp).json")
+        try? FileManager.default.copyItem(at: kitFile, to: copy)
+    }
+
+    private var currentKit: SamplerKit {
         var kit = SamplerKit()
         kit.slots = slots
         kit.padBindings = padBindings
@@ -1455,16 +1517,47 @@ final class SamplerStore {
         kit.deviceProfiles = deviceProfiles
         kit.pattern = sequencer.pattern
         kit.master = master
+        return kit
+    }
+
+    /// Waits for a run of changes to finish, then saves everything as it is by then.
+    private func saveSoon() {
+        saveTask?.cancel()
+        hasUnsavedChanges = true
         saveTask = Task {
             try? await Task.sleep(for: .seconds(0.5))
             guard !Task.isCancelled else { return }
-            await Self.save(kit)
+            hasUnsavedChanges = false
+            saveCount += 1
+            await Self.saveInBackground(currentKit, number: saveCount)
         }
     }
 
-    @concurrent nonisolated private static func save(_ kit: SamplerKit) async {
+    private func saveBeforeQuitting() {
+        guard hasLoadedKit else { return }
+        effects.readSettingsOfOpenWindows()
+        // Even with nothing waiting, the last save may still be on its way to the disk.
+        guard hasUnsavedChanges || saveCount > 0 else { return }
+        saveTask?.cancel()
+        hasUnsavedChanges = false
+        saveCount += 1
+        Self.save(currentKit, number: saveCount)
+    }
+
+    /// The number of the last save written, so one still being written can't land on top of a newer one.
+    nonisolated private static let lastSaved = OSAllocatedUnfairLock(initialState: 0)
+
+    @concurrent nonisolated private static func saveInBackground(_ kit: SamplerKit, number: Int) async {
+        save(kit, number: number)
+    }
+
+    nonisolated private static func save(_ kit: SamplerKit, number: Int) {
         guard let data = try? JSONEncoder().encode(kit) else { return }
-        try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
-        try? data.write(to: kitFile, options: .atomic)
+        lastSaved.withLock { last in
+            guard number > last else { return }
+            last = number
+            try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+            try? data.write(to: kitFile, options: .atomic)
+        }
     }
 }
