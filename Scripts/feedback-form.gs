@@ -1,10 +1,12 @@
-// Creates the Sampl Moa bug report form in your Google account, and emails each report to that account's Gmail.
+// Creates the Sampl Moa bug report form in your Google account, and emails each report to you.
 //
 // 1. Go to https://script.google.com, click New project, and replace the code there with this file.
 // 2. Choose setUp in the toolbar, click Run, and allow the permissions it asks for.
 // 3. Copy the two links from the Execution log. Running it again shows the same links without making a second form.
 //
-// Your address is looked up when a report arrives, so it doesn't appear in this file or on the form.
+// Reports go to that account's Gmail. To send them somewhere else, open Project Settings in the script editor and add a
+// script property named reportAddress with the address. Either way it's looked up when a report arrives, so it doesn't
+// appear in this file or on the form.
 
 function setUp() {
   const properties = PropertiesService.getScriptProperties();
@@ -52,5 +54,7 @@ function sendReportToGmail(event) {
     .map(function (answer) { return answer.getItem().getTitle() + '\n' + answer.getResponse(); })
     .join('\n\n');
 
-  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), 'Sampl Moa 버그 신고', report);
+  const address = PropertiesService.getScriptProperties().getProperty('reportAddress')
+    || Session.getEffectiveUser().getEmail();
+  MailApp.sendEmail(address, 'Sampl Moa 버그 신고', report);
 }
